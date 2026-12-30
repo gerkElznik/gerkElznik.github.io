@@ -6,9 +6,13 @@ classes: wide
 excerpt: "Move live workloads from ZooKeeper-backed Kafka 2.8 to a Strimzi-managed Kafka 4.4 cluster on Kubernetes, one application at a time."
 ---
 
-The company I work for has been self-hosting an older version of Apache Kafka in Kubernetes since I started working here.  It's time to upgrade.  Our goal is to move dozens of applications to the new Kafka cluster with zero downtime for our customers and without losing any messages.  For some of those applications, processing a message twice would be just as bad as losing it.
+The company I work for has been self-hosting an older version of Apache Kafka in Kubernetes since I started in 2022.  Alas, it's time to upgrade!  Our goal is to move dozens of applications to a new Kafka cluster with zero downtime for our customers and without losing any messages throughout the process.  For some of those applications, processing a message twice would be just as bad as losing it.
 
-What happens if we need to roll back an application after it's started writing to the new Kafka cluster?  Changing the bootstrap servers back would leave those messages behind.
+So why not just upgrade Kafka in place?  Well, all of those applications share the same cluster.  By spinning up a second one with Strimzi, we can test it with a copy of our production traffic and then move (or roll back) one application at a time.
+
+Consider this.  Let's say we switch our *consumers* over to the new Kafka cluster first.  Our producer is still writing to the old cluster and we're copying those messages over to the new one.  If we need to switch our consumers back, we know the messages are still on the old cluster.  But where do our consumers pick up so they don't skip a message or process one twice?  The same message can have a different offset on each cluster, so we'll use *consumer offset translation* to figure out where to resume reading on each partition.
+
+Now let's say we switch our *producer* over as well and five minutes later we need to roll back.  Pointing the producer back at the old cluster takes care of the *next* message.  What about the ones it published in those five minutes?  We'll use *reverse replication* to copy those messages back to the old cluster so our consumers can read them there if we end up needing to roll back.  That also gives us a chance to verify that each message made it to both clusters exactly once and see how many times our consumers actually processed it.
 
 I put together [an example you can run locally](https://github.com/gerkElznik/kafka-cluster-migration/tree/7b850489e61f3658a0888273a5a6c0cc98c33966) to walk you through the approach we're taking.  The older Kafka cluster is representative of the one we're migrating off of.  I've included two small Go applications so we can move one and roll it back while the other keeps running.
 
@@ -19,6 +23,8 @@ The example starts with Kafka 2.8.2, which [no longer receives bug fixes](https:
 On our Kafka 2.8.2 cluster, one of the brokers acts as the controller.  It uses ZooKeeper to keep track of metadata, including which brokers have replicas of each partition and which replica is the leader.
 
 Kafka 4.x requires [KRaft (Kafka Raft)](https://kafka.apache.org/44/operations/kraft/).  In our new Kafka cluster, three dedicated KRaft controllers elect an active controller and replicate the metadata log.  The brokers still store the messages our applications produce, and we can retire the three ZooKeeper servers.
+
+We could certainly just upgrade in place by first moving to Kafka 3.9, [migrating from ZooKeeper to KRaft](https://kafka.apache.org/39/operations/kraft/#zookeeper-to-kraft-migration) and then upgrading to 4.x.  But being able to move one application at a time is only part of why we think a new cluster is a better fit for us.  We also want to change the way we manage Kafka in Kubernetes.
 
 ## Why Strimzi?
 
@@ -32,11 +38,13 @@ During a [StatefulSet rolling update](https://kubernetes.io/docs/concepts/worklo
 
 Both application topics on `modern-kafka` have [three replicas per partition and `min.insync.replicas=2`](https://github.com/gerkElznik/kafka-cluster-migration/blob/7b850489e61f3658a0888273a5a6c0cc98c33966/k8s/modern/topics.yaml#L7-L27).  Suppose the first broker has restarted, but its replica for `points-earned` partition 0 is still catching up.  Restarting either of the other two brokers would leave just one replica in sync.  Our [producers use `acks=all`](https://github.com/gerkElznik/kafka-cluster-migration/blob/7b850489e61f3658a0888273a5a6c0cc98c33966/cmd/lab/producer.go#L36-L40), so Kafka would reject their writes to that partition.  Strimzi holds off on that restart until the replica catches up.
 
+With [Strimzi Drain Cleaner](https://strimzi.io/docs/operators/1.4.0/deploying#assembly-drain-cleaner-str), the operator can perform those same checks when we drain a Kubernetes node for maintenance.  We can also [enable auto-rebalancing with Cruise Control](https://strimzi.io/docs/operators/1.4.0/deploying#proc-automating-rebalances-str) to redistribute partition replicas when we scale an existing broker node pool up or down.
+
 On the older Kafka cluster we [create the topics with `kafka-topics.sh`](https://github.com/gerkElznik/kafka-cluster-migration/blob/7b850489e61f3658a0888273a5a6c0cc98c33966/.config/mise/tasks/setup/legacy-kafka.sh#L37-L46).  With Strimzi we can define our topics in [`KafkaTopic` resources](https://github.com/gerkElznik/kafka-cluster-migration/blob/7b850489e61f3658a0888273a5a6c0cc98c33966/k8s/modern/topics.yaml#L1-L27) and check them into Git.  When we apply those manifests to Kubernetes, Strimzi's Topic Operator creates or updates the topics in Kafka.
 
 With Kafka's default `delete.topic.enable=true`, the Topic Operator also deletes **the topic and its records** when we [delete the managed `KafkaTopic` resource](https://strimzi.io/docs/operators/1.4.0/deploying#con-deleting-managed-topics-str).  If you use Argo CD, you can enable [automatic sync with pruning](https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/#automatic-pruning) on the Application that manages those manifests.  Removing a topic manifest from Git can then trigger that deletion in Kubernetes.
 
-## Why include PostgreSQL?
+## Why include PostgreSQL in the example?
 
 Even if a Kafka consumer group has zero lag, its consumers may have counted the same page view twice.  That's why I've included PostgreSQL in this example.  We can compare the messages in Kafka with the credits and page views our two Go applications actually recorded.
 
