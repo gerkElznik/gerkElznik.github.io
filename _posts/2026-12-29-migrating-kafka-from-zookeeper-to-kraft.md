@@ -251,3 +251,13 @@ We had 15,789 repeat deliveries on `points-earned` without issuing a single extr
 MirrorMaker 2 replicates asynchronously.  If the original Kafka cluster fails after acknowledging a write and before MirrorMaker 2 copies it, you can still lose data.  The checks above assume both Kafka clusters are available during the move.
 
 When you're finished, `mise run teardown` deletes the local Kubernetes cluster, registry and demo data.
+
+## Wrapping up the migration
+
+So how'd we do?  We deliberately crashed consumers and rolled one application back while the other kept running.  By the time we retired ZooKeeper, both applications were on the new Kafka cluster and we hadn't lost a single message!
+
+Both applications received some messages more than once.  That's why it's important to understand how each consumer processes a message, how downstream systems use the result and whether users can tolerate missing or duplicate data.
+
+We've had a chance to rehearse the migration and work through a few of the things that can go wrong along the way.  That gives us a lot more confidence heading into our production migrations.
+
+Thanks for following along.  If you're planning a Kafka migration of your own, I hope moving that first application feels a little more manageable now.
